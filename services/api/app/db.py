@@ -1,6 +1,6 @@
 from collections.abc import AsyncIterator
 
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -19,9 +19,18 @@ async def init_db() -> None:
     from . import models  # noqa: F401
 
     async with engine.begin() as connection:
+        # Serialize first-start upgrades across API/worker processes. checkfirst
+        # alone has a read/create race. Take this gate before metadata reads.
+        if connection.dialect.name == "sqlite":
+            await connection.execute(text("BEGIN IMMEDIATE"))
+        elif connection.dialect.name == "postgresql":
+            await connection.execute(text(
+                "SELECT pg_advisory_xact_lock(817294602, hashtext(current_schema()))"
+            ))
         await connection.run_sync(Base.metadata.create_all)
         if engine.url.get_backend_name() == "sqlite":
             await _upgrade_sqlite_schema(connection)
+        await _upgrade_query_indexes(connection)
 
 
 async def _upgrade_sqlite_schema(connection) -> None:
@@ -70,6 +79,28 @@ async def _upgrade_sqlite_schema(connection) -> None:
     ):
         if "tasks" in table_names and column not in task_columns:
             await connection.execute(text(f"ALTER TABLE tasks ADD COLUMN {column} {definition}"))
+
+
+async def _upgrade_query_indexes(connection) -> None:
+    """Install additive indexes on existing SQLite and PostgreSQL tables.
+
+    Run after legacy SQLite column upgrades. Inspect columns so partial legacy
+    schemas can still be repaired without attempting indexes on absent columns.
+    No rows, constraints or existing indexes are removed.
+    """
+    from .models import QUERY_INDEXES
+
+    def install(sync_connection):
+        inspector = inspect(sync_connection)
+        tables = set(inspector.get_table_names())
+        for index in QUERY_INDEXES:
+            if index.table.name not in tables:
+                continue
+            columns = {column["name"] for column in inspector.get_columns(index.table.name)}
+            if set(index.columns.keys()) <= columns:
+                index.create(sync_connection, checkfirst=True)
+
+    await connection.run_sync(install)
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:

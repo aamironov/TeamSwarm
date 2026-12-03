@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import math
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,6 +89,37 @@ def _similarity(left: tuple[float, ...], right: tuple[float, ...]) -> float:
 
 
 @dataclass(frozen=True)
+class IndexLimits:
+    max_file_bytes: int = 1024 * 1024
+    max_source_bytes: int = 8 * 1024 * 1024
+    max_nodes: int = 4096
+
+    def __post_init__(self) -> None:
+        if min(self.max_file_bytes, self.max_source_bytes, self.max_nodes) < 0:
+            raise ValueError("Index limits must be nonnegative.")
+
+
+@dataclass(frozen=True)
+class SelectedFile:
+    path: Path
+    relative_path: str
+    identity: tuple[int, int, int, int, int]
+
+    @property
+    def size(self) -> int:
+        return self.identity[2]
+
+
+@dataclass(frozen=True)
+class SelectedFileManifest:
+    root: Path
+    files: tuple[SelectedFile, ...]
+    revision: str
+    max_files: int
+    limits: IndexLimits
+
+
+@dataclass(frozen=True)
 class CodeNode:
     id: str
     path: str
@@ -104,7 +136,7 @@ class CodeNode:
 class RepositoryCodeIndex:
     """In-memory hybrid index with lexical, embedding, and graph rankings."""
 
-    version = "python-hybrid-graph-v2"
+    version = "python-hybrid-graph-v3"
     reciprocal_rank_constant = 60
     semantic_floor = 0.08
     max_rerank_candidates = 24
@@ -115,6 +147,8 @@ class RepositoryCodeIndex:
         nodes: list[CodeNode],
         revision: str,
         embedder: EmbeddingProvider,
+        *,
+        lexical_terms: dict[str, tuple[set[str], set[str], set[str]]] | None = None,
     ) -> None:
         self.root = root
         self.nodes = nodes
@@ -123,6 +157,24 @@ class RepositoryCodeIndex:
         self._embedder = embedder
         self._by_symbol: dict[str, set[str]] = {}
         self._by_id = {node.id: node for node in nodes}
+        self.manifest: SelectedFileManifest | None = None
+        self.config_identity: tuple = ()
+        self.omission_counts: dict[str, int] = {}
+        self._file_nodes: dict[str, tuple[CodeNode, ...]] = {}
+        self._file_node_counts: dict[str, int] = {}
+        lexical_terms = lexical_terms or {}
+        self._lexical_terms = {}
+        for node in nodes:
+            cached_terms = lexical_terms.get(node.id)
+            self._lexical_terms[node.id] = cached_terms if cached_terms is not None else (
+                _terms(node.symbol), _terms(node.path), _terms(node.text)
+            )
+        self.estimated_bytes = sum(
+            len(node.text.encode()) + len(node.contextual_header.encode())
+            + len(node.embedding) * 32
+            + sum(len(term) + 64 for terms in self._lexical_terms[node.id] for term in terms)
+            for node in nodes
+        )
         self._callers_by_symbol: dict[str, set[str]] = {}
         for node in nodes:
             self._by_symbol.setdefault(node.symbol.casefold(), set()).add(node.id)
@@ -131,15 +183,32 @@ class RepositoryCodeIndex:
 
     @staticmethod
     def _paths(root: Path, max_files: int) -> list[Path]:
-        return [
-            path
-            for path in sorted(root.rglob("*.py"))
-            if not any(part in SKIPPED_PARTS for part in path.relative_to(root).parts)
-        ][:max_files]
+        # Sorting Path objects compares components (a/x.py precedes a.py).
+        # Prune before descent; never enumerate ignored subtree contents.
+        paths: list[Path] = []
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [name for name in dirs if name not in SKIPPED_PARTS]
+            paths.extend(
+                Path(directory) / name
+                for name in files
+                if name.endswith(".py") and name not in SKIPPED_PARTS
+            )
+            # rglob also selects matching directories; retain that cap behavior.
+            paths.extend(Path(directory) / name for name in dirs if name.endswith(".py"))
+        return sorted(paths)[:max_files]
 
     @classmethod
-    def workspace_revision(cls, root: Path, max_files: int = 500) -> str:
+    def scan_manifest(
+        cls, root: Path, max_files: int = 500, *, limits: IndexLimits | None = None
+    ) -> SelectedFileManifest:
+        """Scan once; callers may pass this immutable manifest directly to build.
+
+        Stat identity detects ordinary edits, not an atomic filesystem snapshot.
+        Runtime publication must validate a second manifest after building.
+        """
         root = root.resolve()
+        limits = limits or IndexLimits()
+        files: list[SelectedFile] = []
         revision_hasher = hashlib.sha256()
         for path in cls._paths(root, max_files):
             try:
@@ -147,8 +216,28 @@ class RepositoryCodeIndex:
             except OSError:
                 continue
             relative = path.relative_to(root).as_posix()
-            revision_hasher.update(f"{relative}:{stat.st_mtime_ns}:{stat.st_size}".encode())
-        return revision_hasher.hexdigest()
+            identity = (
+                stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+            )
+            files.append(SelectedFile(path, relative, identity))
+            revision_hasher.update(f"{relative}:{identity}".encode())
+        return SelectedFileManifest(root, tuple(files), revision_hasher.hexdigest(),
+                                    max_files, limits)
+
+    @classmethod
+    def workspace_revision(cls, root: Path, max_files: int = 500) -> str:
+        return cls.scan_manifest(root, max_files).revision
+
+    @classmethod
+    def configuration_identity(
+        cls, manifest: SelectedFileManifest, embedder: EmbeddingProvider | None = None
+    ) -> tuple:
+        """Hashable cache/reuse identity; embedding versions identify model options."""
+        embedder = embedder or HashingEmbedder()
+        return (
+            str(manifest.root), manifest.max_files, cls.version, embedder.version,
+            getattr(embedder, "dimensions", None), manifest.limits, tuple(sorted(SKIPPED_PARTS)),
+        )
 
     @classmethod
     def build(
@@ -156,22 +245,83 @@ class RepositoryCodeIndex:
         root: Path,
         max_files: int = 500,
         embedder: EmbeddingProvider | None = None,
+        *,
+        manifest: SelectedFileManifest | None = None,
+        previous: RepositoryCodeIndex | None = None,
+        limits: IndexLimits | None = None,
     ) -> RepositoryCodeIndex:
+        """Build bounded chunks, optionally reusing an earlier index per unchanged file.
+
+        A supplied manifest owns selection/cap/limits and avoids another scan.
+        No filesystem snapshot or runtime cache publication is performed here.
+        Omission counts count files except ``nodes``, which counts definitions.
+        """
         root = root.resolve()
         embedder = embedder or HashingEmbedder()
-        paths = cls._paths(root, max_files)
-        revision = cls.workspace_revision(root, max_files)
+        if manifest is None:
+            manifest = cls.scan_manifest(root, max_files, limits=limits)
+        elif manifest.root != root or (limits is not None and limits != manifest.limits):
+            raise ValueError("Manifest root or limits do not match the build.")
+        limits = manifest.limits
+        config_identity = cls.configuration_identity(manifest, embedder)
+        reusable = previous is not None and previous.config_identity == config_identity
+        old_files = {
+            entry.relative_path: entry.identity
+            for entry in previous.manifest.files
+        } if reusable and previous.manifest else {}
         nodes: list[CodeNode] = []
-        for path in paths:
-            relative = path.relative_to(root).as_posix()
-            try:
-                source = path.read_text(encoding="utf-8")
-                tree = ast.parse(source)
-            except (OSError, SyntaxError, UnicodeDecodeError):
+        lexical_terms: dict[str, tuple[set[str], set[str], set[str]]] = {}
+        file_nodes: dict[str, tuple[CodeNode, ...]] = {}
+        file_node_counts: dict[str, int] = {}
+        omissions = dict(file_bytes=0, build_bytes=0, nodes=0, unreadable=0, invalid_source=0)
+        source_bytes = 0
+        for entry in manifest.files:
+            relative = entry.relative_path
+            if entry.size > limits.max_file_bytes:
+                omissions["file_bytes"] += 1
                 continue
+            if source_bytes + entry.size > limits.max_source_bytes:
+                omissions["build_bytes"] += 1
+                continue
+            source_bytes += entry.size
+            start_node = len(nodes)
+            remaining = limits.max_nodes - start_node
+            if (reusable and old_files.get(relative) == entry.identity
+                    and relative in previous._file_nodes
+                    and len(previous._file_nodes[relative]) >= min(
+                        remaining, previous._file_node_counts[relative])):
+                cached = previous._file_nodes[relative]
+                total_nodes = previous._file_node_counts[relative]
+                nodes.extend(cached[:remaining])
+                lexical_terms.update(
+                    (node.id, previous._lexical_terms[node.id]) for node in cached[:remaining]
+                )
+                file_nodes[relative] = tuple(nodes[start_node:])
+                file_node_counts[relative] = total_nodes
+                omissions["nodes"] += max(0, total_nodes - remaining)
+                continue
+            try:
+                with entry.path.open("rb") as stream:
+                    # One sentinel byte detects growth without trusting new file size.
+                    raw = stream.read(entry.size + 1)
+                if len(raw) > entry.size:
+                    omissions["unreadable"] += 1
+                    continue
+                source = raw.decode("utf-8")
+                tree = ast.parse(source)
+            except OSError:
+                omissions["unreadable"] += 1
+                continue
+            except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError):
+                omissions["invalid_source"] += 1
+                continue
+            total_nodes = 0
             lines = source.splitlines()
             for item in ast.walk(tree):
                 if not isinstance(item, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                total_nodes += 1
+                if len(nodes) >= limits.max_nodes:
                     continue
                 start = item.lineno
                 end = min(getattr(item, "end_lineno", start), start + 119)
@@ -203,7 +353,16 @@ class RepositoryCodeIndex:
                         references=references,
                     )
                 )
-        return cls(root, nodes, revision, embedder)
+            file_nodes[relative] = tuple(nodes[start_node:])
+            file_node_counts[relative] = total_nodes
+            omissions["nodes"] += max(0, total_nodes - remaining)
+        index = cls(root, nodes, manifest.revision, embedder, lexical_terms=lexical_terms)
+        index.manifest = manifest
+        index.config_identity = config_identity
+        index.omission_counts = omissions
+        index._file_nodes = file_nodes
+        index._file_node_counts = file_node_counts
+        return index
 
     @staticmethod
     def _rank(scores: dict[str, float]) -> list[str]:
@@ -242,9 +401,7 @@ class RepositoryCodeIndex:
         semantic_scores: dict[str, float] = {}
         exact_scores: dict[str, float] = {}
         for node in self.nodes:
-            symbol_terms = _terms(node.symbol)
-            path_terms = _terms(node.path)
-            text_terms = _terms(node.text)
+            symbol_terms, path_terms, text_terms = self._lexical_terms[node.id]
             lexical = (
                 8 * len(query_terms & symbol_terms)
                 + 4 * len(query_terms & path_terms)

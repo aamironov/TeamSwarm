@@ -25,6 +25,8 @@ async def api_client(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIterator
     transport = httpx.ASGITransport(app=main.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
+    await main.service.aclose()
+    await main.chat_service.aclose()
     await engine.dispose()
 
 

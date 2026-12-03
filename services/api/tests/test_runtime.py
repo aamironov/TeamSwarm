@@ -379,7 +379,7 @@ async def test_runtime_retrieves_workspace_code_when_enabled(
     code_items = [item for item in selected if item["source"] == "workspace_code"]
     assert code_items
     metadata = code_items[0]["metadata"]
-    assert metadata["index_version"] == "python-hybrid-graph-v2"
+    assert metadata["index_version"] == "python-hybrid-graph-v3"
     assert metadata["embedding_version"] == "feature-hash-word-trigram-v1"
     assert metadata["retrieval_signal"]
     assert float(metadata["retrieval_score"]) > 0
@@ -1286,7 +1286,7 @@ async def test_worker_heartbeat_renews_a_claimed_task_lease(isolated_runtime) ->
     async with runtime.SessionLocal() as session:
         item = await session.get(QueueItemRecord, claim.queue_item_id)
         assert item is not None
-        expired_at = datetime.now(UTC) - timedelta(seconds=1)
+        expired_at = datetime.now(UTC) + timedelta(seconds=1)
         item.lease_expires_at = expired_at
         await session.commit()
 

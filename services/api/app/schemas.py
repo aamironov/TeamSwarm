@@ -253,3 +253,50 @@ class ChatView(BaseModel):
     created_at: datetime
     updated_at: datetime
     messages: list[ChatMessageView] = Field(default_factory=list)
+
+
+class TaskProgress(BaseModel):
+    id: str
+    status: TaskStatus
+    workflow_revision: int
+    queue_status: QueueStatus | None = None
+    worker_id: str | None = None
+
+
+class UsageTotalsView(BaseModel):
+    token_limit: int
+    cost_limit_usd: float
+    input_tokens: int
+    output_tokens: int
+    consumed_tokens: int
+    reserved_tokens: int = 0
+    consumed_cost_usd: float
+
+
+class RunProgress(BaseModel):
+    id: str
+    status: RunStatus
+    created_at: datetime
+    updated_at: datetime
+    tasks: list[TaskProgress]
+    usage: UsageTotalsView
+
+
+class TraceSummaryEvent(BaseModel):
+    id: str
+    timestamp: datetime
+    kind: str
+    message: str
+    task_id: str | None = None
+
+
+class TraceSummary(BaseModel):
+    run_id: str
+    total_events: int
+    truncated: bool
+    events: list[TraceSummaryEvent]
+
+
+class ChatPageView(ChatView):
+    has_more: bool
+    next_before: str | None

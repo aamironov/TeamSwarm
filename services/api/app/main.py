@@ -1,8 +1,11 @@
+import asyncio
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Response, status
+from fastapi import FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 
+from . import db
 from .chat import ChatService
 from .config import get_settings
 from .db import init_db
@@ -12,16 +15,19 @@ from .schemas import (
     ApprovalInput,
     ChatCreate,
     ChatMessageInput,
+    ChatPageView,
     ChatView,
     ModelCatalog,
     ProjectCreate,
     ProjectView,
     ReplayView,
     RunCreate,
+    RunProgress,
     RunQueueView,
     RunView,
     SkillView,
     TokenUsageWindow,
+    TraceSummary,
     TraceView,
     UsageSummary,
 )
@@ -33,8 +39,44 @@ chat_service = ChatService()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    await init_db()
-    yield
+    global service, chat_service
+    if service._closed:
+        service = RunService()
+    if chat_service._closed:
+        chat_service = ChatService()
+    # Only the application's pool belongs to this lifespan. Session factories
+    # injected into services may bind externally owned engines.
+    application_engine = db.engine
+
+    async def close_resources():
+        errors = await asyncio.gather(
+            service.aclose(), chat_service.aclose(), return_exceptions=True
+        )
+        # Writers and their cancellation cleanup must finish before pool teardown.
+        try:
+            await application_engine.dispose()
+        except BaseException as error:
+            errors.append(error)
+        return errors
+
+    try:
+        await init_db()
+        yield
+    finally:
+        # Finish every cleanup even if startup, one close, or the awaiter fails.
+        cleanup = asyncio.create_task(close_resources())
+        cancelled = False
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                cancelled = True
+        errors = cleanup.result()
+        if cancelled:
+            raise asyncio.CancelledError
+        for error in errors:
+            if isinstance(error, BaseException):
+                raise error
 
 
 app = FastAPI(title="TeamSwarm MVP", version="0.1.0", lifespan=lifespan)
@@ -108,17 +150,40 @@ async def create_chat(request: ChatCreate) -> ChatView:
         raise HTTPException(status_code=404, detail="Project not found") from error
 
 
-@app.get("/chats/{chat_id}", response_model=ChatView)
-async def get_chat(chat_id: str) -> ChatView:
+@app.get("/chats/{chat_id}", response_model=ChatPageView | ChatView)
+async def get_chat(
+    chat_id: str,
+    message_limit: Annotated[int | None, Query(ge=1, le=200)] = None,
+    before: Annotated[str | None, Query(max_length=1024)] = None,
+) -> ChatPageView | ChatView:
     try:
+        if message_limit is not None or before is not None:
+            page = await chat_service.get_chat_page(
+                chat_id, limit=message_limit or 50, before=before
+            )
+            return ChatPageView(
+                **page.view.model_dump(), has_more=page.has_more, next_before=page.next_before
+            )
         return await chat_service.get_chat(chat_id)
     except KeyError as error:
         raise HTTPException(status_code=404, detail="Chat not found") from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
-@app.post("/chats/{chat_id}/messages", response_model=ChatView)
-async def send_chat_message(chat_id: str, request: ChatMessageInput) -> ChatView:
+@app.post("/chats/{chat_id}/messages", response_model=ChatPageView | ChatView)
+async def send_chat_message(
+    chat_id: str, request: ChatMessageInput,
+    message_limit: Annotated[int | None, Query(ge=1, le=200)] = None,
+) -> ChatPageView | ChatView:
     try:
+        if message_limit is not None:
+            page = await chat_service.send_message_page(
+                chat_id, request, message_limit=message_limit
+            )
+            return ChatPageView(
+                **page.view.model_dump(), has_more=page.has_more, next_before=page.next_before
+            )
         return await chat_service.send_message(chat_id, request)
     except KeyError as error:
         raise HTTPException(status_code=404, detail="Chat or project not found") from error
@@ -138,6 +203,24 @@ async def create_run(request: RunCreate) -> RunView:
 async def get_run(run_id: str) -> RunView:
     try:
         return await service.get(run_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="Run not found") from error
+
+
+@app.get("/runs/{run_id}/progress", response_model=RunProgress)
+async def get_run_progress(run_id: str) -> RunProgress:
+    try:
+        return await service.progress(run_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="Run not found") from error
+
+
+@app.get("/runs/{run_id}/trace/summary", response_model=TraceSummary)
+async def get_trace_summary(
+    run_id: str, limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> TraceSummary:
+    try:
+        return await service.trace_summary(run_id, limit=limit)
     except KeyError as error:
         raise HTTPException(status_code=404, detail="Run not found") from error
 

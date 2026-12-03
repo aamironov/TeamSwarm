@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from time import perf_counter
 
-from services.api.app.code_context import RepositoryCodeIndex
+import pytest
+
+from services.api.app.code_context import IndexLimits, RepositoryCodeIndex
 from services.api.app.context import ContextItem, ContextOptimizer
 
 
@@ -30,12 +32,17 @@ def _write_workspace(root) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "limits", [None, IndexLimits(max_file_bytes=256, max_source_bytes=4096, max_nodes=10)]
+)
 def test_repository_context_harness_measures_cached_transfer_throughput_and_token_savings(
-    tmp_path,
+    tmp_path, limits,
 ) -> None:
     """The retrieval optimization must preserve relevant code while sending less context."""
     _write_workspace(tmp_path)
-    index = RepositoryCodeIndex.build(tmp_path)
+    index = RepositoryCodeIndex.build(tmp_path, limits=limits)
+    if limits is not None:
+        assert index.omission_counts["nodes"] > 0
     full_repository_tokens = sum(
         ContextItem(
             id=path.relative_to(tmp_path).as_posix(),
