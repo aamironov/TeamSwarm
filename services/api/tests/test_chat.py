@@ -56,6 +56,7 @@ async def test_chat_persists_history_and_uses_project_context(isolated_chat, tmp
     assert updated.messages[1].context_hash
     assert "This is the project context." in provider.prompts[0]
     assert "app.py" in provider.prompts[0]
+    await service.aclose()
 
 
 @pytest.mark.asyncio
@@ -91,3 +92,4 @@ async def test_chat_adds_text_file_attachments_to_the_prompt_with_provenance(
     assert "print('attached')" in provider.prompts[0]
     assert updated.messages[0].attachments[0].filename == "example.py"
     assert len(updated.messages[0].attachments[0].content_hash) == 64
+    await service.aclose()

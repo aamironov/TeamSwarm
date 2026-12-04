@@ -560,3 +560,74 @@ See [evals/README.md](evals/README.md) for the evaluation cases and output.
 
 For the implementation scope, see [MVP.md](MVP.md). For the complete
 provider-neutral design, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
+
+## Performance behavior and bounded dashboard reads
+
+Repository indexing prunes ignored directories before descent. Each context
+lookup validates a fresh metadata manifest (device/inode, size, nanosecond
+mtime/ctime); there is no TTL that skips validation. Ordinary file creation,
+edits, deletion and rename invalidate reuse. Cache identity includes indexing
+configuration and limits. Local approved writes, commands and rollback invalidate
+before and after the mutation under a per-root guard. A changed build is retried
+once, then unstable snippets are omitted. This does not provide an atomic
+snapshot against concurrent edits by another process or deliberately preserved
+metadata.
+
+Coverage limits are 1 MiB per file, 8 MiB source per build and 4,096 nodes;
+omission counts describe excluded coverage. The LRU retains at most eight
+indexes and 64 MiB of estimated source/vector data. That estimate is not process
+RSS or a bound on transient allocations. Scanning, building and retrieval run
+through two worker threads with at most sixteen total admitted jobs; cancellation
+holds admission and root guards until the underlying work exits. Shutdown drains
+owned work.
+
+Queue readiness is filtered in SQL before priority ordering and a 32-candidate
+limit; this bounds returned candidates, not database rows examined. Expired-lease
+recovery handles up to 64 entries per attempt. Capacity
+checks and claims share a short database gate (SQLite `BEGIN IMMEDIATE`,
+PostgreSQL transaction advisory lock), with consistent run-transition locking.
+Worker/attempt ownership fences stale results and settlement. Inline scheduling
+uses completion notifications and a 50–500 ms timeout fallback for changes from
+other processes. Use identical concurrency settings and scheduler versions for
+all workers on one database; mixed scheduler versions are unsupported until
+verified. These controls do not promise exactly-once filesystem effects.
+
+Provider adapters reuse their clients. Shutdown cancels/drains work before
+closing owned providers and executors. Injected clients and transports are
+borrowed by default; explicit ownership options transfer cleanup responsibility.
+Close owned providers on their owning event loop and create new instances for a
+new lifecycle. Optional numeric model timings distinguish request, limiter,
+retry/fallback and available Ollama load/prompt/generation durations. SDK request
+wall time includes any hidden SDK retries; absent timing fields mean unavailable.
+New recorder-based measurements are opt-in through an injected
+`PerformanceRecorder(enabled=True)`, not an environment configuration flag.
+
+The dashboard uses these additive reads:
+
+| Request | Result |
+| --- | --- |
+| `GET /runs/{id}/progress` | Small run/task state and numeric usage totals; no objectives, outputs or event lists. Task count still scales with the run. |
+| `GET /runs/{id}/trace/summary?limit=50` | Latest dashboard-relevant events, returned chronologically; limit 1–200, messages capped at 500 characters, `total_events` and `truncated`. Counts cover relevant event kinds, not every audit record. |
+| `GET /chats/{id}?message_limit=50` | Latest page, with required `has_more` and nullable `next_before` fields. Limits are 1–200. |
+| `GET /chats/{id}?message_limit=50&before=<cursor>` | Older page using the opaque cursor; `before` alone enables paging with limit 50. |
+| `POST /chats/{id}/messages?message_limit=50` | Normal send with a bounded response page. |
+
+Default chat GET/send JSON remains exactly the existing `ChatView`, without
+pagination fields. Paged responses use `ChatPageView`; cursors are chat-bound and
+ordered by message timestamp and ID. Full history remains available through the
+default endpoints. Prompt construction uses the latest sixteen prior messages,
+excluding the current message, in chronological order, with bounded reference
+reads. Existing full run, usage, trace and events APIs remain unchanged.
+
+Refresh timers start after completion, pause while the tab is hidden, and resume
+when visible. Selection changes abort requests and reject stale responses.
+Progress normally refreshes every 900 ms and trace summaries at a three-second
+cadence; errors back off up to thirty seconds. Terminal state triggers a full run
+read followed by final totals/summary reads. Waiting for approval pauses after
+refresh; approval explicitly restarts polling. **Load older messages** and
+**Load full trace** expose history beyond the bounded views.
+
+See [benchmark and verification instructions](benchmarks/README.md) for metric
+definitions, safe synthetic commands, index upgrades/rollback, and required
+PostgreSQL, browser and supported-runtime verification tiers and evidence limits.

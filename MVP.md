@@ -234,3 +234,24 @@ investment using evidence from the recorded traces and evaluations:
 - add controlled experiments if prompt or router variants need causal evidence;
 - add external write tools only after approval workflows and audit requirements
   are implemented.
+
+
+## 12. Performance implementation and verification boundary
+
+The local implementation includes database-side ready-task selection with
+capacity gates and stale-owner fencing, metadata-validated bounded context
+indexes, offloaded filesystem work, managed provider clients, SQL usage
+aggregates, and latest-sixteen-message prompt assembly. Dashboard progress and
+trace-summary reads are additive; chat pagination is opt-in and default JSON
+responses retain their existing shape. The dashboard uses completion-based,
+visibility-aware polling and exposes older messages and full trace on demand.
+
+These changes preserve existing grants, mutation approvals, budgets, idempotency
+and full-history APIs. All workers sharing a database must use the same scheduler
+version and concurrency settings. Metadata freshness does not imply an atomic
+cross-process filesystem snapshot. Detailed limits, lifecycle contracts and API
+options are in [README.md](README.md); reproducible measurements and required
+PostgreSQL/browser/runtime verification tiers are in
+[benchmarks/README.md](benchmarks/README.md). Synthetic fixture timings are evidence
+for those fixtures, not universal latency or throughput promises. Full acceptance
+requires recorded results for the final combined changes across those tiers.

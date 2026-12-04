@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -331,3 +332,18 @@ class UsageRecord(Base):
     estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
     source: Mapped[str] = mapped_column(String(24))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+# Query-plan-validated additive indexes. Also explicitly installed for old tables
+# by db._upgrade_query_indexes; create_all alone skips existing tables.
+QUERY_INDEXES = (
+    Index("ix_task_queue_status_priority_id", QueueItemRecord.status,
+          QueueItemRecord.priority.desc(), QueueItemRecord.id),
+    Index("ix_task_queue_status_lease_id", QueueItemRecord.status,
+          QueueItemRecord.lease_expires_at, QueueItemRecord.id),
+    Index("ix_tasks_status_profile", TaskRecord.status, TaskRecord.model_profile),
+    Index("ix_tasks_run_status", TaskRecord.run_id, TaskRecord.status),
+    Index("ix_usage_events_created_at", UsageRecord.created_at),
+    Index("ix_chat_messages_chat_created_id", ChatMessageRecord.chat_id,
+          ChatMessageRecord.created_at, ChatMessageRecord.id),
+)

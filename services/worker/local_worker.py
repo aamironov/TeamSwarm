@@ -16,10 +16,14 @@ async def main() -> None:
     await init_db()
     worker_id = os.getenv("TEAMSWARM_WORKER_ID", f"worker-{uuid4()}")
     service = RunService(inline_worker_enabled=False)
-    while True:
-        worked = await service.work_once(worker_id)
-        if not worked:
-            await asyncio.sleep(0.5)
+    try:
+        while True:
+            worked = await service.work_once(worker_id)
+            if not worked:
+                await asyncio.sleep(0.5)
+    finally:
+        # work_once drains its child before propagating cancellation.
+        await service.aclose()
 
 
 if __name__ == "__main__":

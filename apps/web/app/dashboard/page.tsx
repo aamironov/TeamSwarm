@@ -1,10 +1,14 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
+
+import { browserVisibility, createPollingController, createRequestScope, createRunPollingController, mergeChatPage } from "./polling.mjs";
+import type { RequestTicket } from "./polling.mjs";
 
 type Task = {
   id: string;
   objective: string;
+  workflow_revision?: number;
   dependencies: string[];
   model_profile: string;
   status: string;
@@ -49,9 +53,10 @@ type Trace = {
   tool_calls: Array<{ task_id: string; tool_name: string; status: string; approval_state: string; rollback_status: string; result_excerpt: string }>;
   approvals: Array<{ workflow_revision: number; decision: string; comment: string }>;
 };
+type TraceSummary = { run_id: string; total_events: number; truncated: boolean; events: Array<{ id: string; timestamp: string; kind: string; message: string }> };
 type Project = { id: string; name: string; directory: string };
-type ChatMessage = { id: string; role: "user" | "assistant"; content: string; model?: string | null; context_hash?: string | null };
-type Chat = { id: string; project_id: string; title: string; messages: ChatMessage[] };
+type ChatMessage = { created_at: string; id: string; role: "user" | "assistant"; content: string; model?: string | null; context_hash?: string | null };
+type Chat = { id: string; project_id: string; title: string; messages: ChatMessage[]; has_more: boolean; next_before: string | null };
 type PromptAttachment = { filename: string; content: string };
 
 const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
@@ -73,6 +78,11 @@ export default function Dashboard() {
   const [mapItems, setMapItems] = useState("partition one\npartition two");
   const [usage24h, setUsage24h] = useState<TokenUsageWindow | null>(null);
   const [trace, setTrace] = useState<Trace | null>(null);
+  const [traceSummary, setTraceSummary] = useState<TraceSummary | null>(null);
+  const [traceLoading, setTraceLoading] = useState(false);
+  const [olderLoading, setOlderLoading] = useState(false);
+  const [requests] = useState(() => ({ projects: createRequestScope(), project: createRequestScope(), chat: createRequestScope(), run: createRequestScope(), createProject: createRequestScope() }));
+  const runPolling = useRef<ReturnType<typeof createRunPollingController<Run, Usage, TraceSummary>> | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectDirectory, setProjectDirectory] = useState("");
   const [selectedProjectId, setSelectedProjectId] = useState("");
@@ -84,6 +94,8 @@ export default function Dashboard() {
   const [chatSending, setChatSending] = useState(false);
   const [chatError, setChatError] = useState("");
   const [error, setError] = useState("");
+  const [catalogRefreshError, setCatalogRefreshError] = useState("");
+  const [runRefreshError, setRunRefreshError] = useState("");
   const isActive = run?.status === "pending" || run?.status === "running";
 
   async function readAttachments(files: FileList | null): Promise<PromptAttachment[]> {
@@ -91,173 +103,249 @@ export default function Dashboard() {
     return Promise.all(Array.from(files).map(async (file) => ({ filename: file.name, content: await file.text() })));
   }
 
+  // All selection requests use tickets so cleanup covers fetch and JSON decoding.
+  async function request(scope: ReturnType<typeof createRequestScope>, action: (ticket: RequestTicket) => Promise<void>, report = setError) {
+    const ticket = scope.ticket();
+    try { await action(ticket); }
+    catch (cause) { if (ticket.current()) report(cause instanceof Error ? cause.message : "Request failed."); }
+    finally { ticket.finish(); }
+  }
+
   useEffect(() => {
-    let mounted = true;
-    async function refreshDashboard() {
-      const [modelsResponse, usageResponse, skillsResponse] = await Promise.all([
-        fetch(`${apiBase}/models`),
-        fetch(`${apiBase}/usage/last-24-hours`),
-        fetch(`${apiBase}/skills`),
-      ]);
-      if (!mounted) return;
-      if (modelsResponse.ok) setCatalog(await modelsResponse.json());
-      if (usageResponse.ok) setUsage24h(await usageResponse.json());
-      if (skillsResponse.ok) setSkills(await skillsResponse.json());
-    }
-    void refreshDashboard();
-    const timer = window.setInterval(() => void refreshDashboard(), 30_000);
+    const visibility = browserVisibility();
+    let skillsLoaded = false;
+    const dashboard = createPollingController({ interval: 30_000, visibility,
+      async refresh(signal, current) {
+        const read = async (path: string) => {
+          const response = await fetch(`${apiBase}${path}`, { signal, cache: "no-store" });
+          const body = await response.json();
+          if (!response.ok) throw new Error("Unable to refresh the dashboard.");
+          return body;
+        };
+        const results = await Promise.allSettled([
+          read("/models"), read("/usage/last-24-hours"),
+          ...(skillsLoaded ? [] : [read("/skills")]),
+        ]);
+        if (!current()) return;
+        const [models, totals] = results;
+        if (models.status === "fulfilled") setCatalog(models.value);
+        if (totals.status === "fulfilled") setUsage24h(totals.value);
+        if (results[2]?.status === "fulfilled") { setSkills(results[2].value); skillsLoaded = true; }
+        if (results.some((result) => result.status === "rejected")) throw new Error("Dashboard refresh failed.");
+      },
+      onError: () => setCatalogRefreshError("Dashboard refresh failed; retrying."),
+      onSuccess: () => setCatalogRefreshError(""),
+    });
+    dashboard.start();
+    void request(requests.projects, async (ticket) => {
+      const next = await ticket.json<Project[]>(`${apiBase}/projects`);
+      if (ticket.current()) setProjects((current) => [...current, ...next.filter((project) => !current.some((item) => item.id === project.id))]);
+    });
     return () => {
-      mounted = false;
-      window.clearInterval(timer);
+      dashboard.dispose();
+      for (const scope of Object.values(requests)) scope.invalidate();
     };
-  }, []);
+  }, [requests]);
+
+  function changeProject(projectId: string) {
+    if (projectId === selectedProjectId) return;
+    requests.project.invalidate();
+    requests.chat.invalidate();
+    requests.createProject.invalidate();
+    requests.run.invalidate();
+    runPolling.current?.dispose();
+    setSelectedProjectId(projectId);
+    setChats([]);
+    setSelectedChat(null);
+    setChatSending(false);
+    setOlderLoading(false);
+    setChatAttachments([]);
+    setRun(null);
+    setTrace(null);
+    setTraceSummary(null);
+    setUsage(null);
+    setTraceLoading(false);
+  }
 
   useEffect(() => {
-    void fetch(`${apiBase}/projects`)
-      .then((response) => response.ok ? response.json() : [])
-      .then((nextProjects) => setProjects(nextProjects));
-  }, []);
+    requests.project.invalidate();
+    if (selectedProjectId) void request(requests.project, async (ticket) => {
+      const next = await ticket.json<Chat[]>(`${apiBase}/projects/${selectedProjectId}/chats`);
+      if (!ticket.current()) return;
+      setChats((current) => [...current, ...next.filter((chat) => !current.some((item) => item.id === chat.id))]);
+    }, setChatError);
+    return () => requests.project.invalidate();
+  }, [selectedProjectId, requests]);
 
   useEffect(() => {
-    if (!selectedProjectId) {
-      setChats([]);
-      setSelectedChat(null);
-      return;
-    }
-    void fetch(`${apiBase}/projects/${selectedProjectId}/chats`)
-      .then((response) => response.ok ? response.json() : [])
-      .then((nextChats) => {
-        setChats(nextChats);
-        setSelectedChat(null);
-      });
-  }, [selectedProjectId]);
-
-  useEffect(() => {
-    if (!run || !isActive) return;
-    const timer = window.setInterval(async () => {
-      const response = await fetch(`${apiBase}/runs/${run.id}`);
-      if (!response.ok) return;
-      const nextRun: Run = await response.json();
-      setRun(nextRun);
-      const usageResponse = await fetch(`${apiBase}/runs/${run.id}/usage`);
-      if (usageResponse.ok) setUsage(await usageResponse.json());
-    }, 900);
-    return () => window.clearInterval(timer);
-  }, [run?.id, isActive]);
-
-  useEffect(() => {
+    setRunRefreshError("");
     if (!run) return;
-    void fetch(`${apiBase}/runs/${run.id}/trace`)
-      .then((response) => response.ok ? response.json() : null)
-      .then((nextTrace) => nextTrace && setTrace(nextTrace));
-  }, [run?.id, run?.status]);
+    const controller = createRunPollingController<Run, Usage, TraceSummary>({
+      initialRun: run, apiBase, visibility: browserVisibility(),
+      onRun: setRun, onUsage: setUsage, onTrace: setTraceSummary,
+      onError: () => setRunRefreshError("Run refresh failed; retrying."),
+      onSuccess: () => setRunRefreshError(""),
+    });
+    runPolling.current = controller;
+    controller.start();
+    return () => { controller.dispose(); if (runPolling.current === controller) runPolling.current = null; };
+    // Status changes belong to the controller, including approval restarts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [run?.id]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    requests.run.invalidate();
+    runPolling.current?.dispose();
+    setRun(null);
+    setTrace(null);
+    setTraceSummary(null);
+    setTraceLoading(false);
     setError("");
     setUsage(null);
-    const response = await fetch(`${apiBase}/runs`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        objective,
-        attachments: runAttachments,
-        workflow,
-        max_cycles: 2,
-        skills: selectedSkills,
-        planner_backend: plannerBackend,
-        workspace_root: projects.find((project) => project.id === selectedProjectId)?.directory,
-        approve_write_tools: approveWriteTools,
-        conditional: workflow === "conditional" ? {
-          condition: conditionValue,
-          if_true: trueBranch,
-          if_false: falseBranch,
-        } : undefined,
-        map_reduce: workflow === "map_reduce" ? {
-          items: mapItems.split("\n").map((item) => item.trim()).filter(Boolean),
-        } : undefined,
-      }),
+    await request(requests.run, async (ticket) => {
+      const nextRun = await ticket.json<Run>(`${apiBase}/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          objective,
+          attachments: runAttachments,
+          workflow,
+          max_cycles: 2,
+          skills: selectedSkills,
+          planner_backend: plannerBackend,
+          workspace_root: projects.find((project) => project.id === selectedProjectId)?.directory,
+          approve_write_tools: approveWriteTools,
+          conditional: workflow === "conditional" ? {
+            condition: conditionValue,
+            if_true: trueBranch,
+            if_false: falseBranch,
+          } : undefined,
+          map_reduce: workflow === "map_reduce" ? {
+            items: mapItems.split("\n").map((item) => item.trim()).filter(Boolean),
+          } : undefined,
+        }),
+      });
+      if (!ticket.current()) return;
+      setRun(nextRun);
+      setRunAttachments([]);
     });
-    if (!response.ok) {
-      setError((await response.json()).detail ?? "Unable to create run.");
-      return;
-    }
-    const nextRun: Run = await response.json();
-    setRun(nextRun);
-    setRunAttachments([]);
   }
 
   async function decideApproval(decision: "approve" | "reject") {
     if (!run) return;
     setError("");
-    const response = await fetch(`${apiBase}/runs/${run.id}/approval`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ decision, comment: `${decision} from dashboard` }),
+    await request(requests.run, async (ticket) => {
+      const nextRun = await ticket.json<Run>(`${apiBase}/runs/${run.id}/approval`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision, comment: `${decision} from dashboard` }),
+      });
+      if (!ticket.current()) return;
+      setRun(nextRun);
+      runPolling.current?.restart(nextRun);
     });
-    if (!response.ok) {
-      setError((await response.json()).detail ?? "Unable to record approval.");
-      return;
-    }
-    setRun(await response.json());
+  }
+
+  async function loadFullTrace() {
+    if (!run || traceLoading) return;
+    setTraceLoading(true);
+    await request(requests.run, async (ticket) => {
+      try {
+        const next = await ticket.json<Trace>(`${apiBase}/runs/${run.id}/trace`);
+        if (ticket.current()) setTrace(next);
+      }
+      finally { if (ticket.current()) setTraceLoading(false); }
+    });
   }
 
   async function createProject(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    requests.createProject.invalidate();
     setChatError("");
-    const response = await fetch(`${apiBase}/projects`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ directory: projectDirectory }),
-    });
-    if (!response.ok) {
-      setChatError((await response.json()).detail ?? "Unable to add project directory.");
-      return;
-    }
-    const project: Project = await response.json();
-    setProjects((current) => [...current.filter((item) => item.id !== project.id), project]);
-    setSelectedProjectId(project.id);
-    setProjectDirectory("");
+    await request(requests.createProject, async (ticket) => {
+      const project = await ticket.json<Project>(`${apiBase}/projects`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ directory: projectDirectory }),
+      });
+      if (!ticket.current()) return;
+      setProjects((current) => [...current.filter((item) => item.id !== project.id), project]);
+      setProjectDirectory("");
+      changeProject(project.id);
+    }, setChatError);
+  }
+
+  function chooseChat(chat: Chat | null) {
+    requests.chat.invalidate();
+    setSelectedChat(chat);
+    setChatAttachments([]);
+    setChatSending(false);
+    setOlderLoading(false);
+    setChatError("");
   }
 
   async function createChat() {
     if (!selectedProjectId) return;
-    const response = await fetch(`${apiBase}/chats`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project_id: selectedProjectId, title: "Project chat" }),
-    });
-    if (!response.ok) return;
-    const chat: Chat = await response.json();
-    setChats((current) => [chat, ...current]);
-    setSelectedChat(chat);
+    chooseChat(null);
+    await request(requests.chat, async (ticket) => {
+      const chat = await ticket.json<Chat>(`${apiBase}/chats`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project_id: selectedProjectId, title: "Project chat" }),
+      });
+      if (!ticket.current()) return;
+      // The creation response is an empty full history, with no older page.
+      setChats((current) => [chat, ...current]);
+      setSelectedChat({ ...chat, has_more: false, next_before: null });
+    }, setChatError);
   }
 
   async function selectChat(chatId: string) {
-    const response = await fetch(`${apiBase}/chats/${chatId}`);
-    if (response.ok) setSelectedChat(await response.json());
+    chooseChat(null);
+    await request(requests.chat, async (ticket) => {
+      const next = await ticket.json<Chat>(`${apiBase}/chats/${chatId}?message_limit=50`);
+      if (ticket.current()) setSelectedChat(next);
+    }, setChatError);
+  }
+
+  async function loadOlderMessages() {
+    if (!selectedChat?.next_before || olderLoading || chatSending) return;
+    const chat = selectedChat;
+    setOlderLoading(true);
+    await request(requests.chat, async (ticket) => {
+      try {
+        const page = await ticket.json<Chat>(`${apiBase}/chats/${chat.id}?message_limit=50&before=${encodeURIComponent(chat.next_before!)}`);
+        if (!ticket.current()) return;
+        setSelectedChat((current) => current?.id === page.id ? mergeChatPage(current, page, true) : current);
+      } finally { if (ticket.current()) setOlderLoading(false); }
+    }, setChatError);
   }
 
   async function sendChat(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedChat || (!chatPrompt.trim() && !chatAttachments.length)) return;
+    if (!selectedChat || chatSending || olderLoading || (!chatPrompt.trim() && !chatAttachments.length)) return;
     setChatSending(true);
     setChatError("");
-    const response = await fetch(`${apiBase}/chats/${selectedChat.id}/messages`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content: chatPrompt || "Please review the attached files.", model_profile: "fast", attachments: chatAttachments }),
-    });
-    setChatSending(false);
-    if (!response.ok) {
-      setChatError((await response.json()).detail ?? "Unable to send message.");
-      return;
-    }
-    const chat: Chat = await response.json();
-    setSelectedChat(chat);
-    setChats((current) => current.map((item) => item.id === chat.id ? { ...item, title: chat.title } : item));
-    setChatPrompt("");
-    setChatAttachments([]);
+    await request(requests.chat, async (ticket) => {
+      try {
+        const chat = await ticket.json<Chat>(`${apiBase}/chats/${selectedChat.id}/messages?message_limit=50`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: chatPrompt || "Please review the attached files.", model_profile: "fast", attachments: chatAttachments }),
+        });
+        if (!ticket.current()) return;
+        setSelectedChat((current) => current?.id === chat.id ? mergeChatPage(current, chat) : current);
+        setChats((current) => current.map((item) => item.id === chat.id ? { ...item, title: chat.title } : item));
+        setChatPrompt("");
+        setChatAttachments([]);
+      } finally { if (ticket.current()) setChatSending(false); }
+    }, setChatError);
+  }
+
+  async function attachFiles(files: FileList | null, target: "chat" | "run") {
+    const ticket = requests[target].ticket();
+    try {
+      const attachments = await readAttachments(files);
+      if (ticket.current()) (target === "chat" ? setChatAttachments : setRunAttachments)(attachments);
+    } catch (cause) { if (ticket.current()) (target === "chat" ? setChatError : setError)(cause instanceof Error ? cause.message : "Unable to read files."); }
+    finally { ticket.finish(); }
   }
 
   return (
@@ -316,7 +404,7 @@ export default function Dashboard() {
         <div className="chat-layout">
           <aside className="chat-sidebar">
             <label htmlFor="project-select">Project context</label>
-            <select id="project-select" value={selectedProjectId} onChange={(event) => setSelectedProjectId(event.target.value)}>
+            <select id="project-select" value={selectedProjectId} onChange={(event) => changeProject(event.target.value)}>
               <option value="">Select a project…</option>
               {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
             </select>
@@ -327,6 +415,7 @@ export default function Dashboard() {
           </aside>
           <div className="conversation">
             {selectedChat ? <>
+              {selectedChat.has_more && <button className="secondary" type="button" disabled={olderLoading || chatSending} onClick={() => void loadOlderMessages()}>{olderLoading ? "Loading…" : "Load older messages"}</button>}
               <div className="messages">
                 {selectedChat.messages.length ? selectedChat.messages.map((message) => <article className={`message ${message.role}`} key={message.id}><span>{message.role === "assistant" ? message.model ?? "assistant" : "you"}</span><p>{message.content}</p></article>) : <p className="muted">Start a conversation. The selected project directory is supplied as bounded context.</p>}
               </div>
@@ -334,9 +423,9 @@ export default function Dashboard() {
                 <label htmlFor="chat-prompt">Message</label>
                 <textarea id="chat-prompt" value={chatPrompt} onChange={(event) => setChatPrompt(event.target.value)} placeholder="Ask about this project…" minLength={1} />
                 <label htmlFor="chat-files">Attach text or source files</label>
-                <input id="chat-files" type="file" multiple accept=".txt,.md,.py,.ts,.tsx,.js,.jsx,.json,.yaml,.yml,.toml,.csv,.html,.css,.sql,.xml,.log" onChange={(event) => void readAttachments(event.target.files).then(setChatAttachments)} />
+                <input id="chat-files" type="file" multiple accept=".txt,.md,.py,.ts,.tsx,.js,.jsx,.json,.yaml,.yml,.toml,.csv,.html,.css,.sql,.xml,.log" onChange={(event) => void attachFiles(event.target.files, "chat")} />
                 {chatAttachments.length > 0 && <p className="muted">Attached: {chatAttachments.map((item) => item.filename).join(", ")}</p>}
-                <button disabled={chatSending || (!chatPrompt.trim() && !chatAttachments.length)}>{chatSending ? "Thinking…" : "Send message"}</button>
+                <button disabled={chatSending || olderLoading || (!chatPrompt.trim() && !chatAttachments.length)}>{chatSending ? "Thinking…" : "Send message"}</button>
               </form>
             </> : <p className="muted">Add a project directory, select it, then create a chat. Chat history is persisted with that project.</p>}
           </div>
@@ -349,7 +438,7 @@ export default function Dashboard() {
           <label htmlFor="objective">Objective</label>
           <textarea id="objective" value={objective} onChange={(event) => setObjective(event.target.value)} placeholder="Describe the work to perform…" minLength={3} required />
           <label htmlFor="run-files">Attach text or source files</label>
-          <input id="run-files" type="file" multiple accept=".txt,.md,.py,.ts,.tsx,.js,.jsx,.json,.yaml,.yml,.toml,.csv,.html,.css,.sql,.xml,.log" onChange={(event) => void readAttachments(event.target.files).then(setRunAttachments)} />
+          <input id="run-files" type="file" multiple accept=".txt,.md,.py,.ts,.tsx,.js,.jsx,.json,.yaml,.yml,.toml,.csv,.html,.css,.sql,.xml,.log" onChange={(event) => void attachFiles(event.target.files, "run")} />
           {runAttachments.length > 0 && <p className="muted">Attached: {runAttachments.map((item) => item.filename).join(", ")}</p>}
           <label htmlFor="workflow">Workflow</label>
           <select id="workflow" value={workflow} onChange={(event) => {
@@ -417,6 +506,8 @@ export default function Dashboard() {
           <button disabled={!objective.trim() || isActive}>{isActive ? "Running…" : "Start run"}</button>
         </form>
         {error && <p className="error">{error}</p>}
+        {catalogRefreshError && <p className="error">{catalogRefreshError}</p>}
+        {runRefreshError && <p className="error">{runRefreshError}</p>}
       </section>
       {run && (
         <section className="panel result">
@@ -439,7 +530,9 @@ export default function Dashboard() {
           </div>
           {usage && <p className="usage">Tokens: {usage.consumed_tokens.toLocaleString()} / {usage.token_limit.toLocaleString()} · Estimated cost: ${usage.consumed_cost_usd.toFixed(4)} / ${usage.cost_limit_usd.toFixed(2)}</p>}
           {run.final_output && <><h2>Consolidated result</h2><pre className="final">{run.final_output}</pre></>}
-          {trace && <><h2>Decision timeline</h2><div className="timeline">{trace.events.filter((event) => ["task_claimed", "model_routed", "task_settled", "capability_denied", "task_recovered"].includes(event.kind)).map((event, index) => <p key={`${event.kind}-${index}`}><strong>{event.kind.replaceAll("_", " ")}</strong> {event.message}</p>)}</div></>}
+          {traceSummary && <><h2>Decision timeline</h2><p className="muted">{traceSummary.truncated ? `Showing the latest ${traceSummary.events.length} relevant events (${traceSummary.total_events} total events).` : `${traceSummary.total_events} total events.`}</p><div className="timeline">{traceSummary.events.map((event) => <p key={event.id}><strong>{event.kind.replaceAll("_", " ")}</strong> {event.message}</p>)}</div></>}
+          <button type="button" className="secondary" disabled={traceLoading} onClick={() => void loadFullTrace()}>{traceLoading ? "Loading…" : "Load full trace"}</button>
+          {trace && <><h2>Full trace snapshot</h2><p className="muted">Loaded on request. Load again to refresh this snapshot.</p><div className="timeline">{trace.events.map((event, index) => <p key={`${event.kind}-${index}`}><strong>{event.kind.replaceAll("_", " ")}</strong> {event.message}</p>)}</div></>}
           {(trace?.workflow_revisions?.length ?? 0) > 0 && <><h2>Workflow revisions</h2><div className="timeline">{trace!.workflow_revisions.map((revision) => <p key={revision.revision}><strong>Revision {revision.revision} · {revision.status}</strong> {revision.reason}</p>)}</div></>}
           {(trace?.tool_calls?.length ?? 0) > 0 && <><h2>Tool calls</h2><div className="timeline">{trace!.tool_calls.map((call, index) => <p key={`${call.task_id}-${index}`}><strong>{call.tool_name} · {call.status} · rollback {call.rollback_status}</strong> {call.result_excerpt}</p>)}</div></>}
           {(trace?.approvals?.length ?? 0) > 0 && <><h2>Approval decisions</h2><div className="timeline">{trace!.approvals.map((approval, index) => <p key={`${approval.workflow_revision}-${index}`}><strong>Revision {approval.workflow_revision} · {approval.decision}</strong> {approval.comment}</p>)}</div></>}
