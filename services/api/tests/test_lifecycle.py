@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from services.api.app import chat, db, main, runtime
 from services.api.app.chat import ChatService
+from services.api.app.models import TaskRecord, TemporalRunRecord
 from services.api.app.providers import MockProvider
 from services.api.app.runtime import QueueClaim, RunService
 from services.api.app.schemas import ChatMessageInput, RunCreate
@@ -317,7 +318,10 @@ async def test_inline_shutdown_does_not_interrupt_child_cleanup(monkeypatch):
 
     class TaskCountSession:
         async def scalar(self, statement):
-            return 3
+            if statement.get_final_froms() == [TaskRecord.__table__]:
+                return 3
+            assert TemporalRunRecord.__tablename__ in str(statement)
+            return None
 
     @asynccontextmanager
     async def sessions():

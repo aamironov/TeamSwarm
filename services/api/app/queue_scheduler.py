@@ -3,7 +3,14 @@
 import asyncio
 from contextlib import asynccontextmanager
 
-from sqlalchemy import text
+from sqlalchemy import exists, select, text
+
+from .models import TemporalRunRecord
+
+
+def local_run(run_id):
+    """Persisted absence is the local backend, irrespective of process settings."""
+    return ~exists(select(TemporalRunRecord.run_id).where(TemporalRunRecord.run_id == run_id))
 
 
 class CompletionNotifier:
@@ -53,7 +60,7 @@ async def run_session(factory, run_id):
         yield session
 
 
-def ready_sql(dialect):
+def ready_sql(dialect, *, temporal=False):
     if dialect == "sqlite":
         dependencies = "json_each(t.dependencies) AS dep"
         dependency_id = "dep.value"
@@ -63,15 +70,19 @@ def ready_sql(dialect):
         dependency_id = "dep.value"
     else:
         raise RuntimeError(f"Unsupported scheduler dialect: {dialect}")
+    ownership = "EXISTS" if temporal else "NOT EXISTS"
     return text(f"""
-        SELECT q.id FROM task_queue q
-        JOIN tasks t ON t.id = q.task_id JOIN runs r ON r.id = q.run_id
+        SELECT q.id, t.model_profile, :profile_limit - COALESCE(capacity.active_count, 0)
+        FROM task_queue q
+        JOIN tasks t ON t.id = q.task_id AND t.run_id = q.run_id
+        JOIN runs r ON r.id = q.run_id
         LEFT JOIN (SELECT model_profile, COUNT(*) AS active_count FROM tasks
                    WHERE status = 'running' GROUP BY model_profile) capacity
                ON capacity.model_profile = t.model_profile
         WHERE q.status = 'queued' AND t.status = 'pending'
           AND r.status IN ('pending', 'running')
           AND (CAST(:run_id AS VARCHAR) IS NULL OR q.run_id = :run_id)
+          AND {ownership} (SELECT 1 FROM temporal_runs backend WHERE backend.run_id = r.id)
           AND NOT EXISTS (
             SELECT 1 FROM {dependencies}
             WHERE NOT EXISTS (SELECT 1 FROM tasks d WHERE d.id = {dependency_id}

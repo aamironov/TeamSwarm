@@ -1,7 +1,8 @@
-"""Database-backed TeamSwarm worker.
+"""Database-backed TeamSwarm worker for locally owned runs.
 
 Run this process with TEAMSWARM_INLINE_WORKER_ENABLED=false in the API process
 to let one or more external workers pull leased, dependency-ready tasks.
+It can drain local runs after new admissions switch to Temporal.
 """
 
 import asyncio

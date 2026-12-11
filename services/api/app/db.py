@@ -1,7 +1,12 @@
 from collections.abc import AsyncIterator
 
 from sqlalchemy import inspect, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.orm import DeclarativeBase
 
 from .config import get_settings
@@ -15,10 +20,11 @@ engine = create_async_engine(get_settings().database_url, future=True)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
-async def init_db() -> None:
+async def init_db(*, database_engine: AsyncEngine | None = None) -> None:
     from . import models  # noqa: F401
 
-    async with engine.begin() as connection:
+    database_engine = engine if database_engine is None else database_engine
+    async with database_engine.begin() as connection:
         # Serialize first-start upgrades across API/worker processes. checkfirst
         # alone has a read/create race. Take this gate before metadata reads.
         if connection.dialect.name == "sqlite":
@@ -28,7 +34,7 @@ async def init_db() -> None:
                 "SELECT pg_advisory_xact_lock(817294602, hashtext(current_schema()))"
             ))
         await connection.run_sync(Base.metadata.create_all)
-        if engine.url.get_backend_name() == "sqlite":
+        if connection.dialect.name == "sqlite":
             await _upgrade_sqlite_schema(connection)
         await _upgrade_query_indexes(connection)
 
@@ -88,12 +94,12 @@ async def _upgrade_query_indexes(connection) -> None:
     schemas can still be repaired without attempting indexes on absent columns.
     No rows, constraints or existing indexes are removed.
     """
-    from .models import QUERY_INDEXES
+    from .models import DURABLE_QUERY_INDEXES, QUERY_INDEXES
 
     def install(sync_connection):
         inspector = inspect(sync_connection)
         tables = set(inspector.get_table_names())
-        for index in QUERY_INDEXES:
+        for index in (*QUERY_INDEXES, *DURABLE_QUERY_INDEXES):
             if index.table.name not in tables:
                 continue
             columns = {column["name"] for column in inspector.get_columns(index.table.name)}

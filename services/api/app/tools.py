@@ -6,6 +6,7 @@ import hashlib
 import json
 import subprocess
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,19 @@ class ToolRequest(BaseModel):
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=160)
 
 
+class ToolCertainty(StrEnum):
+    KNOWN = "known"
+    UNKNOWN = "unknown"
+
+
+class _ToolInputError(ValueError):
+    """A positively identified validation failure within a gateway phase."""
+
+
+class ToolPreimageInputError(_ToolInputError):
+    """Invalid write preimage input identified before tool dispatch."""
+
+
 @dataclass(frozen=True)
 class ToolResult:
     status: str
@@ -25,6 +39,7 @@ class ToolResult:
     side_effect: bool
     approval_state: str
     rollback: dict[str, Any] | None = None
+    certainty: ToolCertainty = ToolCertainty.KNOWN
 
     @property
     def output_hash(self) -> str:
@@ -35,6 +50,7 @@ class ToolGateway:
     """Validate and execute a small, auditable local tool registry."""
 
     version = "local-v1"
+    command_tools = {"workspace.run_command", "git.status"}
     write_tools = {"workspace.write_file", "workspace.replace_text"}
     registry = {
         "workspace.list_files": {
@@ -112,6 +128,46 @@ class ToolGateway:
         permissions: list[str],
         write_approved: bool,
     ) -> ToolResult:
+        denial = self.denial(request, permissions, write_approved)
+        if denial is not None:
+            return denial
+        side_effect = request.name in self.write_tools
+        try:
+            preimage = self._capture_preimage(request) if side_effect else None
+        except _ToolInputError as error:
+            raise ToolPreimageInputError(str(error)) from error
+        try:
+            output = self._dispatch(request)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            return ToolResult(
+                "failed",
+                str(error) or type(error).__name__,
+                side_effect,
+                "approved" if side_effect else "not_required",
+                certainty=(ToolCertainty.KNOWN if isinstance(error, _ToolInputError)
+                           else ToolCertainty.UNKNOWN),
+            )
+        status = (
+            "failed"
+            if request.name in self.command_tools
+            and not output.startswith("exit_code=0")
+            else "succeeded"
+        )
+        return ToolResult(
+            status,
+            output[: self.max_output_chars],
+            side_effect,
+            "approved" if side_effect else "not_required",
+            self._complete_rollback(preimage) if preimage else None,
+        )
+
+    def denial(
+        self,
+        request: ToolRequest,
+        permissions: list[str],
+        write_approved: bool,
+    ) -> ToolResult | None:
+        """Check declared capability and approval without opening a workspace file."""
         if request.name not in self.registry:
             return ToolResult("denied", f"Unknown tool: {request.name}", False, "not_required")
         if f"tool:{request.name}" not in permissions:
@@ -136,29 +192,7 @@ class ToolGateway:
                 True,
                 "approved",
             )
-        preimage = self._capture_preimage(request) if side_effect else None
-        try:
-            output = self._dispatch(request)
-        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-            return ToolResult(
-                "failed",
-                str(error) or type(error).__name__,
-                side_effect,
-                "approved" if side_effect else "not_required",
-            )
-        status = (
-            "failed"
-            if request.name in {"workspace.run_command", "git.status"}
-            and not output.startswith("exit_code=0")
-            else "succeeded"
-        )
-        return ToolResult(
-            status,
-            output[: self.max_output_chars],
-            side_effect,
-            "approved" if side_effect else "not_required",
-            self._complete_rollback(preimage) if preimage else None,
-        )
+        return None
 
     def rollback(self, payload: dict[str, Any]) -> ToolResult:
         try:
@@ -172,7 +206,7 @@ class ToolGateway:
                 or not isinstance(existed, bool)
                 or not isinstance(expected_hash, str)
             ):
-                raise ValueError("Rollback payload is invalid.")
+                raise _ToolInputError("Rollback payload is invalid.")
             path = self._path(path_value, allow_missing=True)
             current = self._read_text(path) if path.exists() else ""
             current_hash = hashlib.sha256(current.encode()).hexdigest()
@@ -193,7 +227,9 @@ class ToolGateway:
             return ToolResult("succeeded", message, True, "approved")
         except (OSError, ValueError) as error:
             return ToolResult(
-                "failed", str(error) or type(error).__name__, True, "approved"
+                "failed", str(error) or type(error).__name__, True, "approved",
+                certainty=(ToolCertainty.KNOWN if isinstance(error, _ToolInputError)
+                           else ToolCertainty.UNKNOWN),
             )
 
     def _dispatch(self, request: ToolRequest) -> str:
@@ -201,7 +237,7 @@ class ToolGateway:
         if request.name == "workspace.list_files":
             pattern = self._string(arguments, "glob", default="**/*")
             if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
-                raise ValueError("Glob pattern must remain inside the workspace.")
+                raise _ToolInputError("Glob pattern must remain inside the workspace.")
             limit = self._integer(arguments, "limit", default=200, minimum=1, maximum=1_000)
             paths = sorted(
                 str(path.relative_to(self.workspace_root))
@@ -215,7 +251,7 @@ class ToolGateway:
             path = self._path(self._string(arguments, "path"), allow_missing=True)
             content = self._string(arguments, "content")
             if len(content) > 500_000:
-                raise ValueError("Workspace write content exceeds 500000 characters.")
+                raise _ToolInputError("Workspace write content exceeds 500000 characters.")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
             return f"Wrote {len(content)} characters to {path.relative_to(self.workspace_root)}."
@@ -224,40 +260,40 @@ class ToolGateway:
             old = self._string(arguments, "old")
             new = self._string(arguments, "new")
             if len(new) > 500_000:
-                raise ValueError("Replacement content exceeds 500000 characters.")
+                raise _ToolInputError("Replacement content exceeds 500000 characters.")
             expected = self._integer(
                 arguments, "expected_replacements", default=1, minimum=1, maximum=100
             )
             content = self._read_text(path)
             actual = content.count(old)
             if actual != expected:
-                raise ValueError(f"Expected {expected} replacement(s), found {actual}.")
+                raise _ToolInputError(f"Expected {expected} replacement(s), found {actual}.")
             path.write_text(content.replace(old, new), encoding="utf-8")
             return f"Replaced {actual} occurrence(s) in {path.relative_to(self.workspace_root)}."
         if request.name == "workspace.run_command":
             command = arguments.get("command")
             if not isinstance(command, list) or not all(isinstance(item, str) for item in command):
-                raise ValueError("command must be an array of strings.")
+                raise _ToolInputError("command must be an array of strings.")
             self._validate_command(command)
             cwd_value = self._string(arguments, "cwd", default=".")
             cwd = self._path(cwd_value)
             if not cwd.is_dir():
-                raise ValueError("Command cwd must be a directory.")
+                raise _ToolInputError("Command cwd must be a directory.")
             return self._run(command, cwd)
         if request.name == "git.status":
             return self._run(["git", "status", "--short", "--branch"], self.workspace_root)
-        raise ValueError(f"Unsupported tool: {request.name}")
+        raise _ToolInputError(f"Unsupported tool: {request.name}")
 
     def _path(self, relative: str, allow_missing: bool = False) -> Path:
         if Path(relative).is_absolute():
-            raise ValueError("Tool paths must be relative to the workspace.")
+            raise _ToolInputError("Tool paths must be relative to the workspace.")
         candidate = (self.workspace_root / relative).resolve()
         if not candidate.is_relative_to(self.workspace_root):
-            raise ValueError("Tool path escapes the workspace.")
+            raise _ToolInputError("Tool path escapes the workspace.")
         if ".git" in candidate.relative_to(self.workspace_root).parts:
-            raise ValueError("Direct access to .git is forbidden.")
+            raise _ToolInputError("Direct access to .git is forbidden.")
         if not allow_missing and not candidate.exists():
-            raise ValueError(f"Workspace path does not exist: {relative}")
+            raise _ToolInputError(f"Workspace path does not exist: {relative}")
         return candidate
 
     def _capture_preimage(self, request: ToolRequest) -> dict[str, Any]:
@@ -286,9 +322,9 @@ class ToolGateway:
             ["git", "diff", "--check"],
         )
         if not any(command[: len(prefix)] == prefix for prefix in allowed_prefixes):
-            raise ValueError("Command is not in the Tool Gateway allowlist.")
+            raise _ToolInputError("Command is not in the Tool Gateway allowlist.")
         if any(item in {";", "&&", "||", "|", ">", ">>", "<"} for item in command):
-            raise ValueError("Shell control operators are forbidden.")
+            raise _ToolInputError("Shell control operators are forbidden.")
         path_candidates = [
             item.split("=", maxsplit=1)[-1] if "=" in item else item
             for item in command[1:]
@@ -297,12 +333,12 @@ class ToolGateway:
             Path(item).is_absolute() or ".." in Path(item).parts
             for item in path_candidates
         ):
-            raise ValueError("Command arguments must remain inside the workspace.")
+            raise _ToolInputError("Command arguments must remain inside the workspace.")
 
     @staticmethod
     def _read_text(path: Path) -> str:
         if path.stat().st_size > 2_000_000:
-            raise ValueError("Workspace file exceeds the 2000000-byte tool limit.")
+            raise _ToolInputError("Workspace file exceeds the 2000000-byte tool limit.")
         return path.read_text(encoding="utf-8")
 
     def _run(self, command: list[str], cwd: Path) -> str:
@@ -321,7 +357,7 @@ class ToolGateway:
     def _string(arguments: dict[str, Any], key: str, default: str | None = None) -> str:
         value = arguments.get(key, default)
         if not isinstance(value, str) or (default is None and not value):
-            raise ValueError(f"{key} must be a non-empty string.")
+            raise _ToolInputError(f"{key} must be a non-empty string.")
         return value
 
     @staticmethod
@@ -334,7 +370,7 @@ class ToolGateway:
     ) -> int:
         value = arguments.get(key, default)
         if not isinstance(value, int) or not minimum <= value <= maximum:
-            raise ValueError(f"{key} must be an integer from {minimum} to {maximum}.")
+            raise _ToolInputError(f"{key} must be an integer from {minimum} to {maximum}.")
         return value
 
 

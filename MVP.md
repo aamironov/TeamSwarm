@@ -57,9 +57,8 @@ control plane yet.
 - One bounded prompt-quantification workflow: a parent prompt may fan out to at
   most three deterministically partitioned child prompts with a shared immutable
   context prefix and a required consolidation task.
-- Immutable workflow revisions plus a bounded review/repair template; a roadmap
-  remains for conditional branching, map/reduce, bounded refinement loops, and
-  interactive human approval gates.
+- Immutable workflow revisions for bounded review/repair, conditional branching,
+  map/reduce, bounded refinement, and interactive human approval gates.
 - Capability-scoped local Tool Gateway with workspace containment, command
   allowlisting, audit records, mutation idempotency, and explicit per-run write
   approval.
@@ -73,6 +72,11 @@ control plane yet.
 - Run history, structured logs, trace IDs, and immutable result artifacts.
 - Database-backed task queue with leased worker claims and dependency-aware
   dispatch.
+- Optional Temporal coordination for new runs, with SQL still authoritative
+  for admission, task results, approval and cancellation. The default remains
+  local SQL execution. Recovery reuses committed results and stops for follow-up
+  when an external effect cannot be proven. See the
+  [durable execution operator guide](docs/durable-execution.md).
 - Task contracts, capability-scoped context access, immutable artifacts,
   deterministic evaluations, and replayable routing decisions.
 
@@ -87,10 +91,10 @@ control plane yet.
 - Live traffic experiments, causal effect estimation, and automated prompt
   promotion.
 - Autonomous self-improvement; the MVP may create a diagnostic report only.
-- Interactive human-review pauses and non-workspace external side effects.
+- Non-workspace external side effects and automated repair of uncertain effects.
 - General workflow templates beyond the existing sequential, parallel,
   retry/fallback, bounded prompt-quantification, delivery-cycle, and
-  review/repair paths.
+  typed workflow paths listed above.
 - Multi-region deployment and service decomposition. The MVP supports a
   database-backed worker pool; high-availability scheduling remains deferred.
 
@@ -133,8 +137,8 @@ or bypass budget enforcement.
   partition rationale, shared-context hash, per-child budgets, and
   consolidation policy in the trace.
 - The default cache scope is one run. Cross-run reuse is out of scope.
-- External tools are read-only in the MVP. Writes require a later approval
-  workflow.
+- Workspace writes require explicit per-run approval. Non-workspace external
+  writes are deferred.
 - The Usage Meter reserves the maximum configured request budget before a model
   call and releases unused capacity after it settles.
 
@@ -150,6 +154,8 @@ GET    /runs/{runId}/usage   retrieve dimensional usage and allowance summary
 GET    /runs/{runId}/trace   retrieve tasks, routing, grants, and validation
 GET    /runs/{runId}/queue   retrieve task queue claims and worker state
 GET    /runs/{runId}/replay  retrieve immutable artifacts and evaluations
+GET    /runs/{runId}/execution retrieve SQL-backed execution and cleanup state
+GET    /health/ready         retrieve SQL readiness and durable backlog counts
 ```
 
 ## 7. Acceptance criteria
@@ -191,6 +197,8 @@ The MVP is complete when all of the following hold:
    branch, map/reduce, bounded refinement loop, then human approval gate. Each
    template must create immutable graph revisions and enforce iteration, time,
    cost, token, and capability caps.
+10. Add opt-in Temporal coordination over the same SQL task graph and runtime,
+    with durable controls, named work, and bounded effect recovery.
 
 ## 9. Initial evaluation scenarios
 

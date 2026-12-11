@@ -310,3 +310,153 @@ async def test_enqueue_parent_order_with_foreign_keys(
     finally:
         await service.aclose()
         await engine.dispose()
+
+
+def mixed_claim_process(url, schema, workspace, ready, start, results, limits, durable):
+    from services.api.app.durable_state import TaskClaim
+    from services.api.tests.test_durable_schema import _engine
+    from services.worker.durable_contracts import AdvanceStatus
+
+    async def run():
+        engine = _engine(url, schema)
+        runtime.SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+        settings = Settings(
+            _env_file=None, provider_mode="mock", workflow_backend="temporal",
+            project_context_roots=workspace, max_concurrent_tasks=limits[0],
+            max_concurrent_tasks_per_profile=limits[1],
+        )
+        runtime.get_settings = lambda: settings
+        service = RunService(MockProvider(), False, UnchangedVersionControl())
+        try:
+            ready.put(os.getpid())
+            assert await asyncio.to_thread(start.wait, 10)
+            if durable:
+                request, authority = durable
+                result = await service._claim_durable_target(
+                    request, authority=authority, admission_open=lambda: True,
+                )
+                assert isinstance(result, TaskClaim) or result is AdvanceStatus.STALE
+                item_id = result.queue_item_id if isinstance(result, TaskClaim) else None
+            else:
+                claim = await service._claim_next(f"process-{os.getpid()}", None)
+                item_id = claim.queue_item_id if claim else None
+            results.put((os.getpid(), durable is not None, item_id))
+        finally:
+            await service.aclose()
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgresql"])
+@pytest.mark.parametrize("limits", [(1, 4), (4, 1)])
+def test_local_and_temporal_processes_share_capacity(tmp_path, monkeypatch, backend, limits):
+    from uuid import uuid4
+
+    from sqlalchemy import text
+
+    from services.api.app.db import init_db
+    from services.api.app.models import TemporalTaskAttemptRecord
+    from services.api.tests.test_durable_ownership import bind_run, only_item
+    from services.api.tests.test_durable_schema import _disposable_postgres_url, _engine
+    from services.worker.durable_contracts import AdvanceRequest, TargetKind
+
+    url = (
+        f"sqlite+aiosqlite:///{tmp_path / 'mixed.sqlite'}"
+        if backend == "sqlite"
+        else _disposable_postgres_url()
+    )
+    schema = f"dur04_process_{uuid4().hex}" if backend == "postgresql" else None
+    workspace = str(tmp_path)
+    context = multiprocessing.get_context("spawn")
+    ready, results = context.Queue(), context.Queue()
+    start = context.Event()
+    processes = []
+
+    async def prepare():
+        if schema is not None:
+            admin = create_async_engine(url)
+            try:
+                async with admin.begin() as connection:
+                    await connection.execute(text(f"CREATE SCHEMA {schema}"))
+            finally:
+                await admin.dispose()
+        engine = _engine(url, schema)
+        try:
+            await init_db(database_engine=engine)
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            settings = Settings(
+                _env_file=None, provider_mode="mock", project_context_roots=workspace,
+                max_concurrent_tasks=limits[0], max_concurrent_tasks_per_profile=limits[1],
+            )
+            monkeypatch.setattr(runtime, "SessionLocal", factory)
+            monkeypatch.setattr(runtime, "get_settings", lambda: settings)
+            service = RunService(MockProvider(), False, UnchangedVersionControl())
+            try:
+                local = await service.create(RunCreate(objective="Local capacity contender"))
+                settings.workflow_backend = "temporal"
+                temporal = await service.create(RunCreate(objective="Temporal capacity contender"))
+                authority, chain = await bind_run(factory, settings, temporal.id)
+                local_item = await only_item(factory, local.id)
+                temporal_item = await only_item(factory, temporal.id)
+                # Both tasks contend for the same profile as well as total capacity.
+                async with factory.begin() as session:
+                    for item in (local_item, temporal_item):
+                        (await session.get(TaskRecord, item.task_id)).model_profile = "cheap"
+                    (await session.get(QueueItemRecord, temporal_item.id)).priority = 100
+                request = AdvanceRequest(temporal.id, chain, TargetKind.TASK, temporal_item.id, 1)
+                return {False: local_item.id, True: temporal_item.id}, (request, authority)
+            finally:
+                await service.aclose()
+        finally:
+            await engine.dispose()
+
+    async def verify(expected_item_ids, claimed_by_temporal, claimed_id):
+        engine = _engine(url, schema)
+        try:
+            async with async_sessionmaker(engine)() as session:
+                for temporal, item_id in expected_item_ids.items():
+                    item = await session.get(QueueItemRecord, item_id)
+                    assert item.status == ("claimed" if item_id == claimed_id else "queued")
+                    attempt = await session.get(TemporalTaskAttemptRecord, item_id)
+                    assert (attempt is not None) == (temporal and claimed_by_temporal)
+        finally:
+            await engine.dispose()
+
+    try:
+        expected_item_ids, durable = asyncio.run(prepare())
+        for contender in (None, durable):
+            process = context.Process(
+                target=mixed_claim_process,
+                args=(url, schema, workspace, ready, start, results, limits, contender),
+            )
+            process.start()
+            processes.append(process)
+        pids = {ready.get(timeout=15) for _ in processes}
+        assert len(pids) == 2
+        start.set()
+        outcomes = [results.get(timeout=15) for _ in processes]
+        for process in processes:
+            process.join(timeout=15)
+            assert process.exitcode == 0
+        assert {pid for pid, _, _ in outcomes} == pids
+        [(claimed_by_temporal, claimed_id)] = [
+            (temporal, item_id) for _, temporal, item_id in outcomes if item_id
+        ]
+        assert claimed_id == expected_item_ids[claimed_by_temporal]
+        asyncio.run(verify(expected_item_ids, claimed_by_temporal, claimed_id))
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
+        if schema is not None:
+            async def drop_schema():
+                admin = create_async_engine(url)
+                try:
+                    async with admin.begin() as connection:
+                        await connection.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                finally:
+                    await admin.dispose()
+
+            asyncio.run(drop_schema())
