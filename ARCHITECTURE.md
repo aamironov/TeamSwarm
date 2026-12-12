@@ -48,8 +48,9 @@ planning and consolidation make execution easier to inspect, resume, and test.
    after they pass representative evaluations for quality, latency, and cost.
 6. **Least context and least privilege.** Each task receives only the context
    and tools necessary to complete it.
-7. **Durable, resumable execution.** A run can be resumed from recorded state
-   without repeating successful side effects.
+7. **Durable, resumable execution.** Recovery reuses committed results and can
+   resume provably unstarted work. An unproven external effect stops automatic
+   execution and preserves evidence for follow-up.
 8. **Causal claims require experiments.** Production traces can reveal useful
    correlations, but a component is credited with causing an improvement only
    after a controlled experiment or an explicitly documented causal method.
@@ -577,6 +578,25 @@ run, task, attempt, and trace identifiers.
 Sensitive content is encrypted, access-controlled, and redacted from normal
 logs. Retention policy applies independently to prompts, artifacts, and audit
 metadata.
+
+#### SQL execution and opt-in Temporal coordination
+
+The local SQL worker is the default. For an opt-in run, the graph, accepted
+idempotency key, and immutable Temporal registration commit together. A dedicated
+route-matched worker leases pending dispatch and wake intent from SQL. Temporal
+history carries bounded identifiers, statuses and wake generations. Prompts,
+task results, approval decisions, and the application outcome stay in SQL.
+
+The deterministic workflow calls `teamswarm.inspect_run` to read SQL and
+`teamswarm.advance_run` to advance an exact queue or finalizer target. Both
+backends share SQL capacity and dependency rules. SQL leases and committed
+effect markers govern admission to provider, tool, command, Git snapshot and
+rollback work. An infrastructure redelivery rechecks SQL ownership and receipts
+before further execution. A known application failure may spend a remaining
+business attempt. Unknown outcomes stop replay, including fallback and inferred
+compensation. Late receipts may supplement evidence while the application outcome
+stays terminal. The [durable execution operator guide](docs/durable-execution.md)
+covers diagnostics, recovery limits and compatible rollout.
 
 ### 5.13 Causal Attribution and Experiment Tracker
 
@@ -1396,7 +1416,7 @@ These choices should be made during implementation planning because they depend
 on language, hosting, scale, and compliance requirements:
 
 - implementation language and web framework;
-- database, artifact store, and durable workflow engine;
+- production database, artifact storage, and workflow-engine hosting policies;
 - first and second LLM providers;
 - exact model-routing score thresholds;
 - secret manager and identity provider;

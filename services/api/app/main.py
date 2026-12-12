@@ -4,6 +4,7 @@ from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import SQLAlchemyError
 
 from . import db
 from .chat import ChatService
@@ -17,11 +18,13 @@ from .schemas import (
     ChatMessageInput,
     ChatPageView,
     ChatView,
+    DatabaseReadiness,
     ModelCatalog,
     ProjectCreate,
     ProjectView,
     ReplayView,
     RunCreate,
+    RunExecutionView,
     RunProgress,
     RunQueueView,
     RunView,
@@ -92,6 +95,17 @@ app.add_middleware(
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "provider_mode": get_settings().provider_mode}
+
+
+@app.get(
+    "/health/ready", response_model=DatabaseReadiness,
+    responses={503: {"model": DatabaseReadiness}},
+)
+async def health_ready(response: Response) -> DatabaseReadiness:
+    readiness = await service.readiness()
+    if readiness.database == "unavailable":
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    return readiness
 
 
 @app.get("/models", response_model=ModelCatalog)
@@ -223,6 +237,16 @@ async def get_trace_summary(
         return await service.trace_summary(run_id, limit=limit)
     except KeyError as error:
         raise HTTPException(status_code=404, detail="Run not found") from error
+
+
+@app.get("/runs/{run_id}/execution", response_model=RunExecutionView)
+async def get_run_execution(run_id: str) -> RunExecutionView:
+    try:
+        return await service.execution(run_id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail="Run not found") from error
+    except (SQLAlchemyError, OSError, TimeoutError) as error:
+        raise HTTPException(status_code=503, detail="Database unavailable") from error
 
 
 @app.get("/runs/{run_id}/queue", response_model=RunQueueView)

@@ -17,7 +17,7 @@ services, and OpenAI are optional additions.
 | Next.js Web UI | dashboard, task graph, model/usage views, project chat | `http://localhost:3000` |
 | SQLite or PostgreSQL | persistent application data | `./teamswarm.db` or port `5432` |
 | Ollama (optional) | local Llama/Qwen inference | `http://localhost:11434` |
-| Docker services (optional) | PostgreSQL plus future Redis, MinIO, and Temporal integration | see `infra/docker-compose.yml` |
+| Docker services (optional) | PostgreSQL and Temporal for opt-in durable execution, plus Redis and MinIO | see `infra/docker-compose.yml` |
 
 ## Prerequisites
 
@@ -383,9 +383,8 @@ remote and local models visually distinct.
 ## Use PostgreSQL and local backing services
 
 The supplied Compose file starts PostgreSQL, Redis, MinIO, and Temporal. The
-current API actively uses PostgreSQL; Redis, MinIO, and Temporal are included
-for the next durable-execution integration and do not need application setup
-for the MVP.
+API can use PostgreSQL for application data. Temporal is optional for durable
+run execution. Redis and MinIO are unused by the application.
 
 1. Keep the PostgreSQL connection string from `.env.example`:
 
@@ -428,6 +427,17 @@ TEAMSWARM_WORKER_ID=worker-b uv run python -m services.worker.local_worker
 A task runs only after all declared dependencies succeed. Workers receive only
 the task-scoped context and artifacts that the Lead Agent grants; queue-wide
 state and ungranted results are not exposed to models.
+
+### Opt in to Temporal for new runs
+
+The local SQL queue is the default and works without a Temporal connection.
+To enable Temporal for new runs, configure `TEAMSWARM_WORKFLOW_BACKEND=temporal`
+on the API and run the dedicated worker with
+`uv run python -m services.worker.worker`. The API and worker need the same SQL
+database, allowlisted workspace and Temporal route settings. See the
+[durable execution operator guide](docs/durable-execution.md) for setup, health
+and execution diagnostics, and the rollout and drain sequence for an existing
+installation.
 
 ## Project-scoped persistent chat
 
@@ -556,7 +566,8 @@ See [evals/README.md](evals/README.md) for the evaluation cases and output.
 - Token totals are exact for the mock provider and provider-reported where the
   provider supplies usage. Subscription usage is internal until reconciled
   against a provider billing feed.
-- Temporal is scaffolded but is not yet the API's active execution backend.
+- Temporal is an opt-in execution backend for new runs. Accepted runs keep their
+  original backend, and uncertain external effects stop for operator follow-up.
 
 For the implementation scope, see [MVP.md](MVP.md). For the complete
 provider-neutral design, see [ARCHITECTURE.md](ARCHITECTURE.md).

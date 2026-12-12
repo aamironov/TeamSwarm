@@ -52,6 +52,7 @@ async def test_run_api_exposes_completed_run_usage_trace_queue_and_replay(api_cl
     trace = await api_client.get(f"/runs/{run_id}/trace")
     queue = await api_client.get(f"/runs/{run_id}/queue")
     replay = await api_client.get(f"/runs/{run_id}/replay")
+    execution = await api_client.get(f"/runs/{run_id}/execution")
 
     assert run.json()["status"] == "succeeded"
     assert usage.json()["consumed_tokens"] > 0
@@ -62,3 +63,6 @@ async def test_run_api_exposes_completed_run_usage_trace_queue_and_replay(api_cl
     }
     assert {item["status"] for item in queue.json()["items"]} == {"completed"}
     assert len(replay.json()["artifacts"]) == 2
+    assert execution.json()["backend"] == "local"
+    assert execution.json()["execution_state"] == "terminal"
+    assert execution.json()["temporal"] is None

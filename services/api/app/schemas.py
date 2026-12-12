@@ -1,13 +1,83 @@
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
+
+from services.worker.durable_contracts import (
+    MAX_GENERATION,
+    MAX_RELAY_RETRIES,
+    MAX_REVISION,
+    CleanupPhase,
+    CoordinatorState,
+    DiagnosticCode,
+    StartPhase,
+)
 
 TaskStatus = Literal["pending", "running", "succeeded", "failed", "cancelled"]
 RunStatus = Literal[
     "pending", "running", "waiting_approval", "succeeded", "failed", "cancelled"
 ]
 QueueStatus = Literal["queued", "claimed", "completed", "failed", "cancelled"]
+
+ExecutionBackend = Literal["local", "temporal"]
+ExecutionState = Literal[
+    "accepted", "awaiting_dispatch", "active", "approval_paused", "terminal", "blocked", "uncertain"
+]
+Count = Annotated[int, Field(ge=0, le=MAX_GENERATION)]
+AgeSeconds = Annotated[int, Field(ge=0, le=MAX_REVISION)]
+RouteFingerprint = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class TemporalReadinessCounts(BaseModel):
+    registered_runs: Count
+    awaiting_start: Count
+    open_coordinators: Count
+    approval_paused: Count
+    wake_pending: Count
+    blocked: Count
+    uncertain: Count
+    cleanup_pending: Count
+    cleanup_blocked: Count
+    oldest_awaiting_start_age_seconds: AgeSeconds | None
+
+
+class DatabaseReadiness(BaseModel):
+    status: Literal["ready", "unavailable"]
+    database: Literal["available", "unavailable"]
+    admission_backend: ExecutionBackend
+    route_fingerprint: RouteFingerprint | None
+    temporal: TemporalReadinessCounts | None
+
+
+class TemporalExecutionView(BaseModel):
+    route_fingerprint: RouteFingerprint | None
+    start_phase: StartPhase
+    coordinator_state: CoordinatorState
+    cleanup_phase: CleanupPhase
+    diagnostic_code: DiagnosticCode | None
+    uncertainty_code: DiagnosticCode | None
+    cleanup_diagnostic_code: Literal["cleanup_required", "cleanup_failed"] | None
+    diagnostic_age_seconds: AgeSeconds | None
+    uncertainty_age_seconds: AgeSeconds | None
+    cleanup_diagnostic_age_seconds: AgeSeconds | None
+    start_age_seconds: AgeSeconds | None
+    desired_generation: Count
+    delivered_generation: Count
+    observed_generation: Count
+    relay_retries: int = Field(ge=0, le=MAX_RELAY_RETRIES)
+    live_owners: Count
+    pending_rollbacks: Count
+
+
+class RunExecutionView(BaseModel):
+    run_id: str
+    backend: ExecutionBackend
+    application_status: RunStatus
+    execution_state: ExecutionState
+    age_seconds: AgeSeconds
+    queued_tasks: Count
+    claimed_tasks: Count
+    temporal: TemporalExecutionView | None
 
 
 class Budget(BaseModel):

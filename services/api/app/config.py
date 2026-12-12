@@ -1,15 +1,32 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from services.worker.durable_contracts import TemporalRoute, task_timeout_class
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="TEAMSWARM_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env", env_prefix="TEAMSWARM_", extra="ignore", hide_input_in_errors=True
+    )
 
     database_url: str = "sqlite+aiosqlite:///./teamswarm.db"
     provider_mode: str = "mock"
+    workflow_backend: Literal["local", "temporal"] = "local"
+    temporal_address: str = "localhost:7233"
+    temporal_address_legacy: str | None = Field(
+        default=None, validation_alias="TEMPORAL_ADDRESS", exclude=True, repr=False
+    )
+    temporal_namespace: str = "default"
+    temporal_task_queue: str = "teamswarm"
+    temporal_dispatch_poll_seconds: float = Field(default=1, gt=0, le=2)
+    temporal_rpc_timeout_seconds: float = Field(default=1, gt=0, le=2)
+    temporal_relay_lease_seconds: float = Field(default=3, gt=0, le=15)
+    temporal_relay_concurrency: int = Field(default=4, ge=1, le=32)
+    temporal_reconcile_seconds: float = Field(default=30, gt=0, le=30)
     fast_model: str = "gpt-5.6-terra"
     strong_model: str = "gpt-5.6-sol"
     fallback_model: str = "gpt-5.6-sol"
@@ -72,6 +89,34 @@ class Settings(BaseSettings):
     default_token_budget: int = 12_000
     default_cost_budget_usd: float = 2.0
     api_cors_origin: str = "http://localhost:3000"
+
+    @model_validator(mode="after")
+    def validate_temporal_settings(self) -> "Settings":
+        legacy_address = self.temporal_address_legacy
+        if "temporal_address" not in self.model_fields_set and legacy_address is not None:
+            self.temporal_address = legacy_address
+        self.temporal_address = self.temporal_route.address
+        if self.temporal_relay_lease_seconds <= self.temporal_rpc_timeout_seconds:
+            raise ValueError("Temporal relay lease must exceed the RPC timeout.")
+        if self.workflow_backend == "temporal":
+            if min(
+                self.max_task_attempts,
+                self.task_lease_seconds,
+                self.max_concurrent_tasks,
+                self.max_concurrent_tasks_per_profile,
+            ) < 1:
+                raise ValueError("Temporal attempts, lease and task concurrency must be positive.")
+            task_timeout_class(
+                min(self.max_task_attempts, 2), self.max_tool_calls_per_task,
+                self.task_timeout_seconds, self.tool_timeout_seconds,
+            )
+        return self
+
+    @property
+    def temporal_route(self) -> TemporalRoute:
+        return TemporalRoute(
+            self.temporal_address, self.temporal_namespace, self.temporal_task_queue
+        )
 
     def model_for(self, profile: str) -> str:
         provider_mode = self.provider_mode.lower()

@@ -3,7 +3,9 @@ from uuid import uuid4
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -12,9 +14,25 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
+
+from services.worker.durable_contracts import (
+    MAX_RELAY_RETRIES,
+    MAX_REVISION,
+    MIN_NAMESPACE_RETENTION_SECONDS,
+    START_PROOF_SECONDS,
+    CleanupPhase,
+    CoordinatorState,
+    DiagnosticCode,
+    EffectKind,
+    EffectPhase,
+    FinalizerPhase,
+    StartPhase,
+    TargetKind,
+)
 
 from .db import Base
 
@@ -187,6 +205,152 @@ class QueueItemRecord(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+def _durable_codes(column: str, values) -> CheckConstraint:
+    allowed = ", ".join(f"'{value}'" for value in values)
+    return CheckConstraint(f"{column} IN ({allowed})", name=f"ck_temporal_{column}")
+
+
+class TemporalRunRecord(Base):
+    """Immutable backend registration, bounded dispatch intent and one finalizer slot."""
+
+    __tablename__ = "temporal_runs"
+    __table_args__ = (
+        _durable_codes("start_phase", StartPhase),
+        _durable_codes("coordinator_state", CoordinatorState),
+        _durable_codes("cleanup_phase", CleanupPhase),
+        _durable_codes("diagnostic_code", DiagnosticCode),
+        _durable_codes("uncertainty_code", DiagnosticCode),
+        _durable_codes("finalizer_kind", (TargetKind.SNAPSHOT, TargetKind.ROLLBACK)),
+        _durable_codes("finalizer_phase", FinalizerPhase),
+        CheckConstraint(
+            "(namespace_uuid IS NULL AND namespace_retention_seconds IS NULL "
+            "AND first_start_at IS NULL AND start_proof_deadline IS NULL "
+            "AND start_phase NOT IN ('possibly_sent', 'acknowledged')) OR "
+            "(namespace_uuid IS NOT NULL "
+            f"AND namespace_retention_seconds >= {MIN_NAMESPACE_RETENTION_SECONDS} "
+            "AND namespace_retention_seconds IS NOT NULL "
+            "AND first_start_at IS NOT NULL AND start_proof_deadline IS NOT NULL "
+            "AND start_proof_deadline > first_start_at AND start_phase <> 'pending')",
+            name="ck_temporal_start_proof",
+        ),
+        CheckConstraint(
+            "(start_phase <> 'acknowledged' OR first_chain_uuid IS NOT NULL) "
+            "AND (first_chain_uuid IS NULL OR namespace_uuid IS NOT NULL)",
+            name="ck_temporal_first_chain",
+        ),
+        CheckConstraint(
+            "first_start_at IS NULL OR "
+            "strftime('%Y-%m-%d %H:%M:%f', start_proof_deadline) = "
+            f"strftime('%Y-%m-%d %H:%M:%f', first_start_at, '+{START_PROOF_SECONDS} seconds')",
+            name="ck_temporal_sqlite_proof_interval",
+        ).ddl_if(dialect="sqlite"),
+        CheckConstraint(
+            "first_start_at IS NULL OR start_proof_deadline = "
+            f"first_start_at + INTERVAL '{START_PROOF_SECONDS} seconds'",
+            name="ck_temporal_postgresql_proof_interval",
+        ).ddl_if(dialect="postgresql"),
+        CheckConstraint(
+            "desired_generation >= 0 AND delivered_generation BETWEEN 0 AND desired_generation "
+            "AND observed_generation BETWEEN 0 AND desired_generation",
+            name="ck_temporal_generations",
+        ),
+        CheckConstraint(
+            f"relay_retries BETWEEN 0 AND {MAX_RELAY_RETRIES}", name="ck_temporal_retries"
+        ),
+        CheckConstraint(
+            "(relay_token IS NULL AND relay_expires_at IS NULL) OR "
+            "(relay_token IS NOT NULL AND relay_expires_at IS NOT NULL)",
+            name="ck_temporal_relay_lease",
+        ),
+        CheckConstraint(
+            "(finalizer_kind IS NULL AND finalizer_target_uuid IS NULL "
+            "AND finalizer_revision IS NULL AND finalizer_phase IS NULL) OR "
+            "(finalizer_kind IS NOT NULL AND finalizer_target_uuid IS NOT NULL "
+            f"AND finalizer_revision BETWEEN 1 AND {MAX_REVISION} "
+            "AND finalizer_revision IS NOT NULL AND finalizer_phase IS NOT NULL)",
+            name="ck_temporal_finalizer_target",
+        ),
+        CheckConstraint(
+            "finalizer_epoch >= 0 AND "
+            "((finalizer_owner IS NULL AND finalizer_expires_at IS NULL) OR "
+            "(finalizer_owner IS NOT NULL AND finalizer_expires_at IS NOT NULL "
+            "AND finalizer_phase IS NOT NULL AND finalizer_epoch > 0))",
+            name="ck_temporal_finalizer_lease",
+        ),
+    )
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True)
+    route_fingerprint: Mapped[str] = mapped_column(String(64))
+    workflow_id: Mapped[str] = mapped_column(String(50), unique=True)
+    start_phase: Mapped[str] = mapped_column(String(16), server_default=StartPhase.PENDING)
+    namespace_uuid: Mapped[str | None] = mapped_column(String(36))
+    namespace_retention_seconds: Mapped[int | None] = mapped_column(BigInteger)
+    first_start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    start_proof_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    first_chain_uuid: Mapped[str | None] = mapped_column(String(36), unique=True)
+    desired_generation: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    delivered_generation: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    observed_generation: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    dispatch_due_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    reconcile_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    relay_token: Mapped[str | None] = mapped_column(String(36))
+    relay_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    relay_retries: Mapped[int] = mapped_column(Integer, server_default="0")
+    coordinator_state: Mapped[str] = mapped_column(
+        String(16), server_default=CoordinatorState.UNKNOWN
+    )
+    cleanup_phase: Mapped[str] = mapped_column(String(16), server_default=CleanupPhase.NONE)
+    diagnostic_code: Mapped[str | None] = mapped_column(String(40))
+    diagnostic_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    uncertainty_code: Mapped[str | None] = mapped_column(String(40))
+    uncertainty_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finalizer_kind: Mapped[str | None] = mapped_column(String(16))
+    finalizer_target_uuid: Mapped[str | None] = mapped_column(String(36))
+    finalizer_revision: Mapped[int | None] = mapped_column(Integer)
+    finalizer_phase: Mapped[str | None] = mapped_column(String(16))
+    finalizer_receipt_id: Mapped[str | None] = mapped_column(String(36))
+    finalizer_owner: Mapped[str | None] = mapped_column(String(36))
+    finalizer_epoch: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    finalizer_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class TemporalTaskAttemptRecord(Base):
+    """One effect witness per logical queue item, independent of activity deliveries."""
+
+    __tablename__ = "temporal_task_attempts"
+    __table_args__ = (
+        _durable_codes("effect_kind", EffectKind),
+        _durable_codes("effect_phase", EffectPhase),
+        CheckConstraint(
+            "attempt_cap BETWEEN 1 AND 2 AND outer_attempt BETWEEN 0 AND attempt_cap "
+            f"AND inner_step BETWEEN 0 AND {MAX_REVISION} "
+            "AND (outer_attempt > 0 OR inner_step = 0)",
+            name="ck_temporal_attempt_ordinals",
+        ),
+        CheckConstraint(
+            "claim_epoch >= 0 AND ((owner IS NULL AND owner_expires_at IS NULL) OR "
+            "(owner IS NOT NULL AND owner_expires_at IS NOT NULL AND claim_epoch > 0))",
+            name="ck_temporal_task_lease",
+        ),
+    )
+
+    queue_item_id: Mapped[str] = mapped_column(
+        ForeignKey("task_queue.id", ondelete="CASCADE"), primary_key=True
+    )
+    claim_epoch: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    owner: Mapped[str | None] = mapped_column(String(36))
+    owner_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempt_cap: Mapped[int] = mapped_column(Integer)
+    outer_attempt: Mapped[int] = mapped_column(Integer, server_default="0")
+    inner_step: Mapped[int] = mapped_column(Integer, server_default="0")
+    effect_kind: Mapped[str | None] = mapped_column(String(16))
+    effect_phase: Mapped[str] = mapped_column(String(16), server_default=EffectPhase.PRISTINE)
+    uncheckpointed_work: Mapped[bool] = mapped_column(Boolean, server_default=false())
+
+
 class TaskContractRecord(Base):
     __tablename__ = "task_contracts"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
@@ -346,4 +510,23 @@ QUERY_INDEXES = (
     Index("ix_usage_events_created_at", UsageRecord.created_at),
     Index("ix_chat_messages_chat_created_id", ChatMessageRecord.chat_id,
           ChatMessageRecord.created_at, ChatMessageRecord.id),
+)
+
+DURABLE_QUERY_INDEXES = (
+    Index(
+        "ix_temporal_runs_dispatch_due",
+        TemporalRunRecord.route_fingerprint,
+        TemporalRunRecord.dispatch_due_at,
+        TemporalRunRecord.run_id,
+        sqlite_where=TemporalRunRecord.dispatch_due_at.is_not(None),
+        postgresql_where=TemporalRunRecord.dispatch_due_at.is_not(None),
+    ),
+    Index(
+        "ix_temporal_runs_reconcile_due",
+        TemporalRunRecord.route_fingerprint,
+        TemporalRunRecord.reconcile_due_at,
+        TemporalRunRecord.run_id,
+        sqlite_where=TemporalRunRecord.reconcile_due_at.is_not(None),
+        postgresql_where=TemporalRunRecord.reconcile_due_at.is_not(None),
+    ),
 )
